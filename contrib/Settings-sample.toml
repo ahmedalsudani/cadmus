@@ -242,7 +242,7 @@ power-off = 3.0
 intensity = 0.0
 warmth = 0.0
 
-# Over-The-Air (OTA) updates allow you to download and install
-# Cadmus builds directly from GitHub.
-# Authentication for main branch and PR builds is handled via GitHub device auth flow.
+# Over-The-Air (OTA) updates: HTTPS URL to KoboRoot.tgz or a .zip containing it.
+# Example: update-url = "https://example.com/cadmus/KoboRoot.tgz"
 [ota]
+# update-url =

@@ -15,13 +15,11 @@ pub mod button;
 pub mod calculator;
 pub mod clock;
 pub mod common;
-pub mod device_auth;
 pub mod dialog;
 pub mod dictionary;
 pub mod file_chooser;
 pub mod filler;
 pub mod frontlight;
-pub mod github;
 pub mod home;
 pub mod icon;
 pub mod image;
@@ -57,7 +55,6 @@ pub mod top_bar;
 pub mod touch_events;
 
 use self::calculator::LineOrigin;
-use self::github::GithubEvent;
 use self::key::KeyKind;
 use crate::color::Color;
 use crate::context::Context;
@@ -73,7 +70,6 @@ use crate::metadata::{
 use crate::settings::{
     self, ButtonScheme, FinishedAction, FirstColumn, RotationLock, SecondColumn,
 };
-use crate::view::ota::OtaEntryId;
 use downcast_rs::{impl_downcast, Downcast};
 use fxhash::FxHashMap;
 use std::collections::VecDeque;
@@ -430,10 +426,10 @@ pub enum Event {
     /// use cadmus_core::view::{Event, ViewId};
     /// use cadmus_core::view::ota::OtaViewId;
     ///
-    /// // Focus the PR input field (e.g. after building the PR input screen).
+    /// // Focus the OTA screen (e.g. after opening Check for Updates).
     /// // Note: `hub` is provided by the application's event loop.
     /// # let (hub, _) = std::sync::mpsc::channel();
-    /// hub.send(Event::Focus(Some(ViewId::Ota(OtaViewId::PrInput)))).ok();
+    /// hub.send(Event::Focus(Some(ViewId::Ota(OtaViewId::Main)))).ok();
     ///
     /// // Clear focus from all views.
     /// hub.send(Event::Focus(None)).ok();
@@ -501,8 +497,6 @@ pub enum Event {
     /// The file chooser was closed.
     ///  The `Option<PathBuf>` contains the selected path, if any.
     FileChooserClosed(Option<PathBuf>),
-    /// GitHub authentication and API interaction events.
-    Github(GithubEvent),
     /// Settings-specific events
     Settings(settings_editor::SettingsEvent),
     /// Request to open a [`NamedInput`](named_input::NamedInput) text overlay.
@@ -527,11 +521,6 @@ pub enum Event {
         label: String,
         percent: u8,
     },
-    /// Signal to start downloading the stable release after version check.
-    ///
-    /// This event is sent from the version check thread when the remote version
-    /// is newer than the current version, triggering the actual download to begin.
-    StartStableReleaseDownload,
     /// Result of a background dictionary install spawned by `CategoryEditor`.
     ///
     /// Sent from the download thread when the install completes (success or
@@ -798,7 +787,6 @@ pub enum EntryId {
     PowerOff,
     CheckForUpdates,
     FileEntry(PathBuf),
-    Ota(OtaEntryId),
 }
 
 impl EntryKind {

@@ -528,12 +528,15 @@ pub struct LoggingSettings {
 
 /// OTA update settings.
 ///
-/// Authentication is handled via GitHub device auth flow — no token configuration
-/// is required in `Settings.toml`. The token is obtained interactively and
-/// persisted to disk by the application.
+/// Set [`OtaSettings::update_url`] to an HTTPS URL serving `KoboRoot.tgz` or a zip
+/// containing it. No authentication is supported.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
-pub struct OtaSettings {}
+pub struct OtaSettings {
+    /// HTTPS URL for the update artifact (`KoboRoot.tgz` or `.zip` with `KoboRoot.tgz` inside).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_url: Option<String>,
+}
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -788,12 +791,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ota_settings_serializes_empty() {
+    fn test_ota_settings_serializes_empty_when_default() {
         let settings = OtaSettings::default();
         let serialized = toml::to_string(&settings).expect("Failed to serialize");
         assert!(
             serialized.is_empty(),
-            "OtaSettings should serialize to an empty string"
+            "Default OtaSettings should omit optional fields"
         );
     }
 
