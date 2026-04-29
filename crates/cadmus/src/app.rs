@@ -308,6 +308,21 @@ fn initiate_suspend(
     debug!("suspend intermission pushed, PrepareSuspend scheduled");
 }
 
+fn set_bluetooth(enable: bool, context: &mut Context) {
+    if context.settings.bluetooth == enable {
+        return;
+    }
+    context.settings.bluetooth = enable;
+    if let Ok(bt) = CURRENT_DEVICE.bluetooth_manager() {
+        thread::spawn(move || {
+            let result = if enable { bt.enable() } else { bt.disable() };
+            if let Err(e) = result {
+                tracing::error!(error = %e, enable, "Failed to toggle Bluetooth");
+            }
+        });
+    }
+}
+
 fn set_wifi(enable: bool, context: &mut Context) {
     if context.settings.wifi == enable {
         return;
@@ -708,6 +723,27 @@ pub fn run() -> Result<(), Error> {
             }
             Err(e) => {
                 tracing::error!(error = %e, "failed to create wifi manager")
+            }
+        }
+    }
+
+    if CURRENT_DEVICE.has_bluetooth() {
+        debug!("starting startup bluetooth management");
+
+        match CURRENT_DEVICE.bluetooth_manager() {
+            Ok(bt) => {
+                let bt_enabled = context.settings.bluetooth;
+                debug!(bt_enabled, "bluetooth status");
+
+                thread::spawn(move || {
+                    let result = if bt_enabled { bt.enable() } else { bt.disable() };
+                    if let Err(e) = result {
+                        tracing::error!(error = %e, bt_enabled, "Failed to set Bluetooth on startup");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to create bluetooth manager")
             }
         }
     }
@@ -1638,6 +1674,9 @@ pub fn run() -> Result<(), Error> {
             }
             Event::Select(EntryId::ToggleWifi) => {
                 set_wifi(!context.settings.wifi, &mut context);
+            }
+            Event::Select(EntryId::ToggleBluetooth) => {
+                set_bluetooth(!context.settings.bluetooth, &mut context);
             }
             Event::Select(EntryId::TakeScreenshot) => {
                 let name = Local::now().format("screenshot-%Y%m%d_%H%M%S.png");

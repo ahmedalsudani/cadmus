@@ -222,6 +222,17 @@ pub fn toggle_main_menu(
                 EntryId::ToggleWifi,
                 context.settings.wifi,
             ),
+        ]);
+
+        if CURRENT_DEVICE.has_bluetooth() {
+            entries.push(EntryKind::CheckBox(
+                "Enable Bluetooth".to_string(),
+                EntryId::ToggleBluetooth,
+                context.settings.bluetooth,
+            ));
+        }
+
+        entries.extend(vec![
             EntryKind::Separator,
             EntryKind::SubMenu("Rotate".to_string(), rotate),
             EntryKind::Command("Take Screenshot".to_string(), EntryId::TakeScreenshot),

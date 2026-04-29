@@ -779,6 +779,7 @@ pub enum EntryId {
     ToggleInverted,
     ToggleDithered,
     ToggleWifi,
+    ToggleBluetooth,
     Rotate(i8),
     Launch(AppCmd),
     SetPenSize(i32),
