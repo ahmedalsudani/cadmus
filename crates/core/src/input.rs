@@ -2,13 +2,14 @@ use crate::device::CURRENT_DEVICE;
 use crate::framebuffer::Display;
 use crate::geom::{LinearDir, Point};
 use crate::settings::ButtonScheme;
-use anyhow::{Context, Error};
-use fxhash::FxHashMap;
+use anyhow::Error;
+use fxhash::{FxHashMap, FxHashSet};
 use std::ffi::CString;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::mem::{self, MaybeUninit};
 use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -58,6 +59,8 @@ pub const KEY_HOME: u16 = 102;
 pub const KEY_LIGHT: u16 = 90;
 pub const KEY_BACKWARD: u16 = 193;
 pub const KEY_FORWARD: u16 = 194;
+pub const KEY_UP: u16 = 103;
+pub const KEY_DOWN: u16 = 108;
 pub const PEN_ERASE: u16 = 331;
 pub const PEN_HIGHLIGHT: u16 = 332;
 pub const SLEEP_COVER: [u16; 2] = [59, 35];
@@ -154,6 +157,10 @@ impl ButtonCode {
             KEY_LIGHT => ButtonCode::Light,
             KEY_BACKWARD => resolve_button_direction(LinearDir::Backward, rotation, button_scheme),
             KEY_FORWARD => resolve_button_direction(LinearDir::Forward, rotation, button_scheme),
+            // External (BT remote) buttons: fixed mapping, independent of
+            // device rotation and ButtonScheme.
+            KEY_UP => ButtonCode::Backward,
+            KEY_DOWN => ButtonCode::Forward,
             PEN_ERASE => ButtonCode::Erase,
             PEN_HIGHLIGHT => ButtonCode::Highlight,
             _ => ButtonCode::Raw(code),
@@ -249,39 +256,192 @@ pub fn raw_events(paths: Vec<String>) -> (Sender<InputEvent>, Receiver<InputEven
     (tx2, rx)
 }
 
+const INPUT_DIR: &str = "/dev/input";
+
+struct InputSource {
+    file: File,
+    canonical: PathBuf,
+}
+
+fn try_open_input(
+    path: &Path,
+    inputs: &mut Vec<InputSource>,
+    seen: &mut FxHashSet<PathBuf>,
+) -> bool {
+    let canonical = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    if seen.contains(&canonical) {
+        return false;
+    }
+    match File::open(path) {
+        Ok(file) => {
+            seen.insert(canonical.clone());
+            inputs.push(InputSource { file, canonical });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn scan_input_dir(inputs: &mut Vec<InputSource>, seen: &mut FxHashSet<PathBuf>) {
+    let entries = match fs::read_dir(INPUT_DIR) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_event = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("event"));
+        if is_event {
+            try_open_input(&path, inputs, seen);
+        }
+    }
+}
+
+fn drain_inotify(
+    inotify_fd: libc::c_int,
+    inputs: &mut Vec<InputSource>,
+    seen: &mut FxHashSet<PathBuf>,
+) {
+    // inotify_event header is 16 bytes followed by a NUL-terminated name of
+    // length `len`. Read in a loop until EAGAIN.
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = unsafe {
+            libc::read(
+                inotify_fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut offset = 0;
+        while offset + mem::size_of::<libc::inotify_event>() <= n {
+            let ev_ptr = unsafe { buf.as_ptr().add(offset) as *const libc::inotify_event };
+            let mask = unsafe { (*ev_ptr).mask };
+            let name_len = unsafe { (*ev_ptr).len } as usize;
+            let name_start = offset + mem::size_of::<libc::inotify_event>();
+            if name_start + name_len > n {
+                break;
+            }
+            // Name is NUL-padded; trim trailing NULs.
+            let raw_name = &buf[name_start..name_start + name_len];
+            let name_end = raw_name.iter().position(|&b| b == 0).unwrap_or(name_len);
+            if let Ok(name) = std::str::from_utf8(&raw_name[..name_end]) {
+                if name.starts_with("event")
+                    && (mask & (libc::IN_CREATE | libc::IN_ATTRIB)) != 0
+                {
+                    let path = Path::new(INPUT_DIR).join(name);
+                    try_open_input(&path, inputs, seen);
+                }
+                // Removal is handled via per-fd read errors in the main loop;
+                // we don't need to act on IN_DELETE here.
+            }
+            offset = name_start + name_len;
+        }
+    }
+}
+
 pub fn parse_raw_events(paths: &[String], tx: &Sender<InputEvent>) -> Result<(), Error> {
-    let mut files = Vec::new();
-    let mut pfds = Vec::new();
+    let mut inputs: Vec<InputSource> = Vec::new();
+    let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
 
     for path in paths.iter() {
-        let file = File::open(path).with_context(|| format!("can't open input file {}", path))?;
-        let fd = file.as_raw_fd();
-        files.push(file);
-        pfds.push(libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
+        let p = Path::new(path);
+        if !try_open_input(p, &mut inputs, &mut seen) {
+            // Preserve the original strictness: if a configured static path
+            // can't be opened (and isn't just a duplicate), surface an error.
+            if !seen.contains(&fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())) {
+                return Err(Error::msg(format!("can't open input file {}", path)));
+            }
+        }
+    }
+
+    // Pick up any other evdev nodes already present (e.g. a BT remote that
+    // was connected before Cadmus started).
+    scan_input_dir(&mut inputs, &mut seen);
+
+    // Watch /dev/input for new evdev nodes (BT remote connect/reconnect).
+    let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if inotify_fd >= 0 {
+        if let Ok(c) = CString::new(INPUT_DIR) {
+            unsafe {
+                libc::inotify_add_watch(
+                    inotify_fd,
+                    c.as_ptr(),
+                    libc::IN_CREATE | libc::IN_ATTRIB,
+                );
+            }
+        }
     }
 
     loop {
+        let mut pfds: Vec<libc::pollfd> = inputs
+            .iter()
+            .map(|i| libc::pollfd {
+                fd: i.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let inotify_idx = if inotify_fd >= 0 {
+            pfds.push(libc::pollfd {
+                fd: inotify_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            Some(pfds.len() - 1)
+        } else {
+            None
+        };
+
         let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
         if ret < 0 {
             break;
         }
-        for (pfd, mut file) in pfds.iter().zip(&files) {
-            if pfd.revents & libc::POLLIN != 0 {
+
+        let mut to_drop: Vec<usize> = Vec::new();
+        for idx in 0..inputs.len() {
+            let revents = pfds[idx].revents;
+            if revents & libc::POLLIN != 0 {
                 let mut input_event = MaybeUninit::<InputEvent>::uninit();
-                unsafe {
+                let read_result = unsafe {
                     let event_slice = slice::from_raw_parts_mut(
                         input_event.as_mut_ptr() as *mut u8,
                         mem::size_of::<InputEvent>(),
                     );
-                    if file.read_exact(event_slice).is_err() {
-                        break;
+                    inputs[idx].file.read_exact(event_slice)
+                };
+                match read_result {
+                    Ok(()) => {
+                        tx.send(unsafe { input_event.assume_init() }).ok();
                     }
-                    tx.send(input_event.assume_init()).ok();
+                    Err(_) => to_drop.push(idx),
                 }
+            } else if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                to_drop.push(idx);
+            }
+        }
+
+        if let Some(i) = inotify_idx {
+            if pfds[i].revents & libc::POLLIN != 0 {
+                drain_inotify(inotify_fd, &mut inputs, &mut seen);
+            }
+        }
+
+        if !to_drop.is_empty() {
+            to_drop.sort_unstable();
+            to_drop.dedup();
+            for idx in to_drop.into_iter().rev() {
+                let dropped = inputs.remove(idx);
+                seen.remove(&dropped.canonical);
             }
         }
     }
