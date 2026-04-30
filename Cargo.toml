@@ -6,6 +6,7 @@ members = [
   "crates/emulator",
   "crates/fetcher",
   "crates/importer",
+  "crates/rss_fetcher",
   "xtask",
 ]
 
